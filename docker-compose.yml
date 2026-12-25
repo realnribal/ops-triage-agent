@@ -1,0 +1,17 @@
+services:
+  api:
+    build: .
+    container_name: ops-triage-agent
+    ports:
+      - "8000:8000"
+    environment:
+      LLM_MODE: ${LLM_MODE:-mock}
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_MODEL: ${HF_MODEL:-}
+      CHECKPOINT_DB_PATH: /app/data/checkpoints.db
+      # Demo placeholder only. Override in a local .env file, never commit a real token.
+      GATEWAY_API_TOKEN: ${GATEWAY_API_TOKEN:-demo-token}
+    volumes:
+      # Persist checkpoints and the idempotency store across container restarts.
+      - ./data:/app/data
+    restart: unless-stopped
