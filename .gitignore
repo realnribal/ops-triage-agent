@@ -31,3 +31,4 @@ data/*
 .idea/
 .DS_Store
 COMMIT_MESSAGES.md
+.streamlit/secrets.toml

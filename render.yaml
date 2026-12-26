@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: ops-triage-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: HF_TOKEN
+        sync: false
+      - key: GATEWAY_API_TOKEN
+        sync: false
+      - key: LLM_BASE_URL
+        value: https://router.huggingface.co/v1
+      - key: LLM_MODEL
+        value: deepseek-ai/DeepSeek-V4.1-Flash
+      - key: MAX_DAILY_LLM_CALLS
+        value: "50"
+      - key: MAX_DAILY_BUDGET_USD
+        value: "1.00"
+      - key: CORS_ORIGINS
+        value: "*"

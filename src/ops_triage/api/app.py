@@ -5,7 +5,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
+import os
+
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 
 from ops_triage import __version__
 from ops_triage.api.adapters import (
@@ -43,6 +46,13 @@ def create_app(service: TriageService | None = None, start_worker: bool = True) 
             "gateway, an async SQLite queue, durable checkpoints and human-in-the-loop approval."
         ),
         lifespan=lifespan,
+    )
+    origins = [item.strip() for item in os.getenv("CORS_ORIGINS", "*").split(",") if item.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins or ["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     def svc(request: Request) -> TriageService:
