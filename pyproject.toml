@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ops-triage-agent"
-version = "0.2.0"
-description = "Ops/SRE incident triage agent: open-weight LLM diagnosis, ChromaDB runbook RAG, FastMCP tool gateway, durable LangGraph checkpoints, async SQLite queue and human-in-the-loop approval."
+version = "0.3.0"
+description = "Ops/SRE incident triage agent: open-weight LLM diagnosis, ChromaDB runbook RAG, FastMCP tool gateway, PII guardrails, LLM budgets, OpenTelemetry traces and online/offline evals."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -19,6 +19,8 @@ dependencies = [
     "chromadb>=1.0",
     "mcp>=1.9,<2",
     "tokenizers>=0.13.2,<1",  # tokenizers 1.x breaks chromadb 1.5 ONNX MiniLM embeddings
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
 ]
 
 [project.optional-dependencies]
