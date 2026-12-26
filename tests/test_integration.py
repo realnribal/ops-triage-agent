@@ -348,7 +348,7 @@ def test_no_secrets_leak_into_state_outputs_or_db(settings):
     conn = sqlite3.connect(settings.checkpoint_db_path)
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     conn.close()
-    assert {"checkpoints", "idempotency_store", "task_queue", "team_memory", "user_memory"} <= tables
+    assert {"checkpoints", "idempotency_store", "task_queue", "team_memory", "user_memory", "usage_daily", "otel_spans"} <= tables
 
 
 # -- Real uvicorn process: restart mid-pause ----------------------------------------

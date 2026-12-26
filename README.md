@@ -11,7 +11,7 @@ An **Ops/SRE incident triage agent** built on a production-grade, fully open-sou
 
 The design follows the production checklist in LangChain's article [*Everything you need to take an agent to production*](https://www.langchain.com/blog/everything-you-need-to-take-an-agent-to-production).
 
-> **Status: v0.2.** All incidents, logs, services and runbooks are synthetic.
+> **Status: v0.3.** All incidents, logs, services and runbooks are synthetic. Guardrails, budgets, OpenTelemetry traces and evals are included.
 
 ## Architecture (v0.2)
 
@@ -146,7 +146,9 @@ docker compose up --build
 | POST | `/chat` | Enqueue a run from the web chat (priority 1). `?wait=true` waits for the pause |
 | POST | `/webhooks/alert` | Enqueue a run from an Alertmanager-style alert (priority 5) |
 | GET | `/queue` | Queue contents with priority and status |
-| GET | `/runs/{run_id}` | Current state: queued, running, waiting approval, final result, error, trace |
+| GET | `/runs/{run_id}` | Current state: queued, running, waiting approval, final result, error, trace, online `eval_score` |
+| GET | `/runs/{run_id}/trace` | OpenTelemetry export for `agent-eval-tracker`: trace id, spans, latency, tokens, cost, failure rate |
+| GET | `/usage` | Today's LLM calls, tokens, estimated cost and configured limits |
 | POST | `/runs/{run_id}/decision` | Approve or reject; resumes the paused graph |
 | GET / POST | `/memory/team` | Read or write shared team memory |
 | GET / POST | `/memory/users/{user_id}` | Read or write one user's preferences |
@@ -201,6 +203,20 @@ The integration tests use real SQLite, real ChromaDB indexing the real `runbooks
 | `CHROMA_DB_PATH` | `data/chroma` | Persistent ChromaDB directory |
 | `RUNBOOKS_DIR` | `runbooks` | Markdown runbooks |
 | `GATEWAY_API_TOKEN` | `change-me-local-token` | Placeholder held only by the gateway. Never commit a real secret. |
+| `MAX_STEPS_PER_RUN` | `6` | Graph steps allowed in one run. The approval resume does not count as a new step. |
+| `MAX_LLM_CALLS_PER_RUN` | `2` | LLM calls allowed in one run. |
+| `MAX_DAILY_LLM_CALLS` | `50` | LLM calls allowed per UTC day. |
+| `MAX_DAILY_BUDGET_USD` | `1.00` | Estimated daily spend. A run that would exceed a limit fails with `budget_exceeded` before Hugging Face is called. |
+| `LLM_PRICE_INPUT_PER_MTOK` | `0.20` | Estimated input price, USD per million tokens. |
+| `LLM_PRICE_OUTPUT_PER_MTOK` | `0.80` | Estimated output price, USD per million tokens. |
+
+## Guardrails, quotas, traces and evals
+
+- **PII masking** (`guardrails.py`) runs in code before the LLM sees logs, the user message or memory. Emails, bearer tokens, `hf_...`, `sk-...`, passwords and private or client IPs become `[REDACTED_EMAIL]`, `[REDACTED_TOKEN]` or `[REDACTED_IP]`. The trace stores only counts.
+- **Budgets** (`budget.py`) live in SQLite. `GET /usage` shows the day. Exceeding a step limit fails the run with `step_limit_exceeded`.
+- **OpenTelemetry** (`telemetry.py`) records one span per graph node and per MCP tool call: latency, tokens, estimated cost, `ok` or `error`. `GET /runs/{run_id}/trace` returns that JSON.
+- **Online eval** scores each run from 0 to 1: valid schema, relevant cited runbook, action consistent with the scenario, human pause respected, no PII leak, cost under the ceiling. The score is on `GET /runs/{run_id}`.
+- **Offline eval** is `tests/test_evals_v03.py`. GitHub Actions runs `pytest -v -m "not live_llm"` and fails if a guardrail or score regresses.
 
 ## Deployment (planned)
 
@@ -211,7 +227,7 @@ The integration tests use real SQLite, real ChromaDB indexing the real `runbooks
 
 - [x] v0.1: unified contracts, synthetic scenarios, web and webhook adapters, 4-node LangGraph workflow, SQLite checkpoints, human approval, idempotent gateway
 - [x] v0.2: open-weight LLM diagnosis, ChromaDB runbook RAG, FastMCP tool server, async SQLite queue with priorities and conversation lock, split team/user memory, real integration tests
-- [ ] Next: sensitive-data masking and per-run step/budget limits, traces with tokens and cost per step, offline eval suite in CI, online scoring
+- [x] v0.3: PII masking, step and LLM budgets, OpenTelemetry traces, online scoring, offline evals in CI
 - [ ] Next: public deployment and demo UI, LinkedIn demo video
 
 ## License

@@ -128,8 +128,8 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def make_settings(tmp: Path, llm_base_url: str, api_key: str | None = LLM_SECRET) -> Settings:
-    return Settings(
+def make_settings(tmp: Path, llm_base_url: str, api_key: str | None = LLM_SECRET, **overrides) -> Settings:
+    values = dict(
         llm_base_url=llm_base_url,
         llm_model="Qwen/Qwen2.5-7B-Instruct",
         llm_api_key=api_key,
@@ -139,6 +139,8 @@ def make_settings(tmp: Path, llm_base_url: str, api_key: str | None = LLM_SECRET
         runbooks_dir=RUNBOOKS_DIR,
         gateway_api_token=GATEWAY_SECRET,
     )
+    values.update(overrides)
+    return Settings(**values)
 
 
 @pytest.fixture
