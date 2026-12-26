@@ -1,55 +1,53 @@
 # ops-triage-agent
 
-An **Ops/SRE incident triage agent** that runs on a production-grade foundation: durable checkpoints, a human approval gate before any remediation, idempotent actions and a tool gateway that keeps credentials away from the agent.
+An **Ops/SRE incident triage agent** built on a production-grade, fully open-source foundation:
 
-The design follows the production checklist in LangChain's article [*Everything you need to take an agent to production*](https://www.langchain.com/blog/everything-you-need-to-take-an-agent-to-production): what separates a prototype from a production agent is the infrastructure around the model, not the prompt.
+- **Real open-weight LLM diagnosis**: `deepseek-ai/DeepSeek-V4.1-Flash` through Hugging Face Inference Providers (OpenAI-compatible endpoint), or any OpenAI-compatible server such as Ollama or vLLM.
+- **Runbook RAG** on Markdown runbooks indexed in **ChromaDB** with its built-in ONNX `all-MiniLM-L6-v2` embeddings.
+- **FastMCP tool server** in front of a tool gateway that keeps credentials away from the agent and enforces caller policy and idempotency.
+- **Durable LangGraph checkpoints** in SQLite and a **human approval gate** (`interrupt()`) before any remediation.
+- **Persistent async SQLite queue** with priorities (live chat before background alerts) and one active run per conversation.
+- **Split long-term memory**: shared team memory and per-user preferences, isolated per `user_id`.
 
-> **Status: v0.1 (steps 1 and 2).** Unified input contracts, three synthetic scenarios, web and webhook adapters, a 4-node LangGraph workflow with SQLite checkpoints, a human-in-the-loop pause, an idempotent tool gateway and tests. Background jobs, multi-user memory, guardrail middleware, evals and the public UI come in later versions (see [Roadmap](#roadmap)).
+The design follows the production checklist in LangChain's article [*Everything you need to take an agent to production*](https://www.langchain.com/blog/everything-you-need-to-take-an-agent-to-production).
 
-The demo runs fully offline: with `LLM_MODE=mock` (the default) the diagnosis is deterministic and **no API key is needed**. All incidents, logs and services are synthetic.
+> **Status: v0.2.** All incidents, logs, services and runbooks are synthetic.
 
-## What it does
-
-1. An incident arrives from the **web chat** (`POST /chat`) or from an **Alertmanager-style webhook** (`POST /webhooks/alert`).
-2. The matching adapter converts the payload into one unified `AgentRequest`, so the agent core never knows which surface it came from.
-3. The LangGraph workflow collects logs through the tool gateway, diagnoses the incident and proposes a remediation (`restart_service`, `rollback_deployment` or `purge_temp_logs`).
-4. The graph **pauses** before executing anything (`interrupt()`) and persists its state to SQLite. The run status is `waiting_approval`.
-5. A human approves or rejects through `POST /runs/{run_id}/decision`. The graph resumes from its checkpoint, even if the server restarted while it was paused, and executes the remediation **at most once**.
-
-## Architecture
+## Architecture (v0.2)
 
 ```mermaid
 flowchart LR
-    WEB["Web chat<br/>POST /chat"] --> A1["Web adapter"]
-    HOOK["Alert webhook<br/>POST /webhooks/alert"] --> A2["Webhook adapter"]
-    A1 --> REQ["AgentRequest<br/>(run_id, conversation_id,<br/>user_id, source, message, scenario_id)"]
-    A2 --> REQ
-    REQ --> API["FastAPI"]
-    API --> G
+    WEB["Web chat<br/>POST /chat<br/>priority 1"] --> ADP["Adapters<br/>to AgentRequest"]
+    HOOK["Alert webhook<br/>POST /webhooks/alert<br/>priority 5"] --> ADP
+    ADP --> Q[("SQLite task queue<br/>priority + per-conversation lock")]
+    Q --> WK["Background worker"]
 
     subgraph G["LangGraph workflow"]
         direction LR
-        C["collect_logs"] --> D["diagnose"] --> P["propose_remediation"] --> X["execute_action<br/>interrupt(): wait for human"]
+        C["collect_logs"] --> S["search_runbooks"] --> M["load_memory"] --> D["diagnose (LLM)"] --> P["propose_remediation"] --> X["execute_action<br/>interrupt(): wait for human"]
     end
 
-    C -- "read_logs" --> GW["Tool gateway<br/>policy + credentials<br/>+ idempotency store"]
-    X -- "execute_remediation<br/>key = run_id:execute_action" --> GW
-    G <--> CP[("SQLite<br/>checkpoints + idempotency")]
-    GW <--> CP
-    HUMAN["Reviewer<br/>POST /runs/{run_id}/decision"] --> API
+    WK --> G
+    G <--> CP[("SQLite checkpoints")]
+    M <--> MEM[("SQLite split memory<br/>team_memory / user_memory")]
+    C -- "MCP stdio" --> MCP["FastMCP server<br/>ops-triage-mcp"]
+    S -- "MCP stdio" --> MCP
+    X -- "MCP stdio" --> MCP
+    MCP --> GW["Tool gateway<br/>policy + credentials<br/>+ idempotency store"]
+    GW --> CHR[("ChromaDB<br/>runbooks/*.md<br/>ONNX MiniLM embeddings")]
+    GW --> LOGS["Synthetic incident logs"]
+    D -- "OpenAI-compatible HTTP" --> LLM["HF Inference Providers<br/>deepseek-ai/DeepSeek-V4.1-Flash<br/>(or Ollama / vLLM)"]
+    HUMAN["Reviewer<br/>POST /runs/{run_id}/decision"] --> G
 ```
 
-### Production checklist coverage (v0.1)
+### How a run flows
 
-| Production concern | In this version |
-| --- | --- |
-| Durable execution | LangGraph `SqliteSaver` writes a checkpoint after every node to `data/checkpoints.db` |
-| Human-in-the-loop | `interrupt()` inside `execute_action`; resume with `Command(resume=decision)` |
-| Idempotency | Gateway stores receipts by `run_id:step`; a replay returns the cached receipt and does not run the action again |
-| Credential isolation | Only the gateway holds `GATEWAY_API_TOKEN`; it checks the caller policy before each tool call |
-| Surface-agnostic core | Web and webhook adapters both produce `AgentRequest` |
-| Tracing | Each node appends a `RunTraceEvent` (step, event, latency) returned with the run |
-| Background jobs, memory, guardrails, evals, deployment | Planned (steps 3 to 6) |
+1. `POST /chat` or `POST /webhooks/alert` converts the payload into one `AgentRequest` and **enqueues** it. The response is `202` with a `run_id` and status `queued` (add `?wait=true` to wait until the run pauses or fails).
+2. The background worker claims queued jobs by priority, skipping any conversation that already has a `running` or `waiting_approval` run.
+3. `collect_logs` and `search_runbooks` call the FastMCP server over stdio; `load_memory` reads team memory and the requesting user's preferences.
+4. `diagnose` calls the open-weight LLM and validates its JSON strictly with Pydantic (`Diagnosis` with `cited_runbooks`, plus `ActionProposal`). Citations are kept only if they point to runbooks actually retrieved from ChromaDB.
+5. `execute_action` pauses with `interrupt()`. The run becomes `waiting_approval`, the worker is free, and the conversation stays locked.
+6. `POST /runs/{run_id}/decision` resumes the checkpoint. On approval the remediation is executed through MCP with idempotency key `run_id:execute_action`; on rejection nothing is executed. The conversation lock is then released.
 
 ## Project layout
 
@@ -60,54 +58,75 @@ ops-triage-agent/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── COMMIT_MESSAGES.md
-├── data/                       # SQLite file lives here (git-ignored)
+├── data/                          # SQLite + ChromaDB live here (git-ignored)
+├── runbooks/
+│   ├── api-memory-leak.md
+│   ├── db-post-deploy-latency.md
+│   └── disk-saturation-worker.md
 ├── src/ops_triage/
-│   ├── contracts.py            # AgentRequest, ApprovalDecision, RunStatus, ActionProposal, RunTraceEvent...
-│   ├── scenarios.py            # 3 synthetic incidents
-│   ├── config.py               # settings from environment variables
-│   ├── service.py              # owns checkpointer + gateway + graph, rebuilds run views
-│   ├── api/
-│   │   ├── adapters.py         # web chat and alert webhook -> AgentRequest
-│   │   └── app.py              # FastAPI endpoints
+│   ├── contracts.py               # AgentRequest, Diagnosis (+cited_runbooks), ActionProposal, RunView...
+│   ├── scenarios.py               # 3 synthetic incidents (logs and metrics)
+│   ├── config.py                  # settings from environment variables / .env
+│   ├── queue.py                   # persistent SQLite queue, priorities, conversation lock
+│   ├── memory.py                  # team_memory and user_memory tables
+│   ├── service.py                 # worker + checkpointer + MCP client + LLM + memory
+│   ├── mcp_server.py              # FastMCP server: read_logs, search_runbooks, execute_remediation
+│   ├── mcp_client.py              # MCP client over stdio used by the agent
+│   ├── rag/runbook_store.py       # ChromaDB indexing and retrieval
 │   ├── agent/
-│   │   ├── graph.py            # 4-node LangGraph workflow with interrupt()
-│   │   └── diagnosis.py        # deterministic mock analyzer + hook for a real LLM
-│   └── gateway/
-│       └── tool_gateway.py     # policy, credentials, idempotency store
+│   │   ├── graph.py               # LangGraph workflow with interrupt()
+│   │   └── diagnosis.py           # OpenAI-compatible LLM client + strict JSON validation
+│   ├── api/
+│   │   ├── adapters.py            # web chat and alert webhook -> AgentRequest
+│   │   └── app.py                 # FastAPI endpoints
+│   └── gateway/tool_gateway.py    # policy, credentials, idempotency store
 └── tests/
-    └── test_workflow.py
+    ├── conftest.py                # real local OpenAI-compatible HTTP server
+    ├── test_integration.py        # real SQLite, ChromaDB, FastMCP, FastAPI, uvicorn
+    └── test_live_hf.py            # live Hugging Face calls (needs HF_TOKEN)
 ```
 
 ## Quickstart
 
-Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.11 or newer.
 
 ```bash
-git clone <your-repo-url> ops-triage-agent
+git clone https://github.com/realnribal/ops-triage-agent.git
 cd ops-triage-agent
-uv sync --extra dev
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
 cp .env.example .env
+# edit .env and set HF_TOKEN=<your Hugging Face token>
+```
 
-uv run uvicorn ops_triage.api.app:app --reload --port 8000 --env-file .env
+The token needs the permission *Make calls to Inference Providers*. The first runbook indexing downloads the ONNX MiniLM model (about 80 MB) into `~/.cache/chroma`.
+
+```bash
+uvicorn ops_triage.api.app:app --port 8000
 ```
 
 Open http://localhost:8000/docs for the interactive API.
 
-### Use a real model (Hugging Face)
-
-Create a token at https://huggingface.co/settings/tokens with the "Make calls to Inference Providers" permission, then set in `.env`:
+### Use Ollama or vLLM instead
 
 ```bash
-LLM_MODE=huggingface
-HF_TOKEN=hf_...
+# Ollama
+LLM_BASE_URL=http://localhost:11434/v1
+LLM_MODEL=qwen2.5:7b-instruct
+LLM_API_KEY=ollama
+
+# vLLM
+LLM_BASE_URL=http://localhost:8000/v1
+LLM_MODEL=deepseek-ai/DeepSeek-V4.1-Flash
+LLM_API_KEY=local
 ```
 
-Restart the server. The model writes the diagnosis; the proposed remediation still comes from the scenario. `diagnosis.analyzer` shows what produced the diagnosis: `huggingface:<model>`, or `mock-fallback` if the call failed (the reason is in the trace as `llm_error`).
-
-### Run the tests
+### Run the FastMCP server on its own
 
 ```bash
-uv run --extra dev pytest -v
+ops-triage-mcp                               # stdio
+ops-triage-mcp --transport streamable-http   # HTTP
 ```
 
 ### Run with Docker
@@ -116,103 +135,85 @@ uv run --extra dev pytest -v
 docker compose up --build
 ```
 
-`./data` is mounted into the container, so paused runs survive `docker compose restart` or a container rebuild.
+`./data` is mounted into the container, so checkpoints, the queue, memory, idempotency receipts and the ChromaDB index survive restarts. `HF_TOKEN` is read from your local `.env`.
 
 ## API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Liveness |
+| GET | `/health` | Liveness, configured model, LLM configured or not, indexed runbook chunks |
 | GET | `/scenarios` | The 3 synthetic scenarios |
-| POST | `/chat` | Start a run from the web chat |
-| POST | `/webhooks/alert` | Start a run from an Alertmanager-style alert |
-| GET | `/runs/{run_id}` | Current state from the checkpoint (pending approval or final result, plus trace) |
+| POST | `/chat` | Enqueue a run from the web chat (priority 1). `?wait=true` waits for the pause |
+| POST | `/webhooks/alert` | Enqueue a run from an Alertmanager-style alert (priority 5) |
+| GET | `/queue` | Queue contents with priority and status |
+| GET | `/runs/{run_id}` | Current state: queued, running, waiting approval, final result, error, trace |
 | POST | `/runs/{run_id}/decision` | Approve or reject; resumes the paused graph |
+| GET / POST | `/memory/team` | Read or write shared team memory |
+| GET / POST | `/memory/users/{user_id}` | Read or write one user's preferences |
 
-### 1. Start a run from the web chat
-
-```bash
-curl -s -X POST http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"scenario_id": "api-memory-leak", "message": "checkout-api keeps restarting"}'
-```
-
-The response contains `run_id`, `"status": "waiting_approval"`, the proposed remediation and the trace. Nothing has been executed yet.
-
-### 2. Start a run from an alert webhook
+### Examples
 
 ```bash
-curl -s -X POST http://localhost:8000/webhooks/alert \
-  -H "Content-Type: application/json" \
-  -d '{
-    "version": "4",
-    "status": "firing",
-    "alerts": [{
-      "status": "firing",
-      "labels": {"alertname": "DatabaseP99LatencyHigh", "service": "orders-db"},
-      "annotations": {"summary": "orders-db p99 latency above 2s after deploy"},
-      "fingerprint": "abc123"
-    }]
-  }'
-```
+# Store memory
+curl -s -X POST localhost:8000/memory/team -H 'Content-Type: application/json' \
+  -d '{"key": "known_pattern", "value": "checkout-api leaks after cache warmup"}'
+curl -s -X POST localhost:8000/memory/users/alice -H 'Content-Type: application/json' \
+  -d '{"key": "language", "value": "fr"}'
 
-The scenario is resolved from `labels.scenario_id`, otherwise from `labels.alertname` or `labels.service`.
+# Start a run and wait until it pauses for approval
+curl -s -X POST 'localhost:8000/chat?wait=true' -H 'Content-Type: application/json' \
+  -d '{"scenario_id": "api-memory-leak", "user_id": "alice"}'
+# -> "status": "waiting_approval", diagnosis with cited_runbooks, proposal, trace
 
-### 3. Simulate a server restart during the pause
-
-```bash
-# Note the run_id returned above, then restart the server:
+# Simulate a server restart during the pause
 #   local:  stop uvicorn (Ctrl+C) and start it again
 #   docker: docker compose restart api
+curl -s localhost:8000/runs/<run_id>      # still "waiting_approval"
 
-curl -s http://localhost:8000/runs/<run_id>
-# -> still "waiting_approval", with the same proposal and trace
+# Approve (remediation runs once) or reject (nothing runs)
+curl -s -X POST localhost:8000/runs/<run_id>/decision -H 'Content-Type: application/json' \
+  -d '{"approved": true, "reviewer": "sre-oncall"}'
+curl -s -X POST localhost:8000/runs/<run_id>/decision -H 'Content-Type: application/json' \
+  -d '{"approved": false, "reviewer": "sre-oncall", "comment": "wait for the release window"}'
 ```
 
-### 4. Approve or reject
+If the LLM credentials are missing, the endpoint is unreachable, or the model returns invalid JSON, the run ends with status `failed` and a clear `error` message; nothing is executed.
+
+## Tests
 
 ```bash
-# Approve: the remediation runs once
-curl -s -X POST http://localhost:8000/runs/<run_id>/decision \
-  -H "Content-Type: application/json" \
-  -d '{"approved": true, "reviewer": "sre-oncall", "comment": "go ahead"}'
-# -> "status": "completed", "execution": {"receipt_id": "...", "replayed": false, ...}
-
-# Reject: nothing is executed
-curl -s -X POST http://localhost:8000/runs/<run_id>/decision \
-  -H "Content-Type: application/json" \
-  -d '{"approved": false, "reviewer": "sre-oncall", "comment": "wait for the next release window"}'
-# -> "status": "rejected"
+pytest -v                  # integration tests; live Hugging Face tests are skipped without HF_TOKEN
+HF_TOKEN=... pytest -m live_llm -v   # live end-to-end test against Hugging Face Inference Providers
 ```
 
-Sending a second decision for the same run returns `409 Conflict`.
+The integration tests use real SQLite, real ChromaDB indexing the real `runbooks/*.md`, a real FastMCP server over stdio with the real MCP client, real FastAPI and a real uvicorn process restarted mid-pause. For the LLM, they start a real local HTTP server that speaks the OpenAI `/v1/chat/completions` protocol, so the production OpenAI client code runs end to end without an internet key. The live tests call `https://router.huggingface.co/v1` with `deepseek-ai/DeepSeek-V4.1-Flash`.
 
 ## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `LLM_MODE` | `mock` | `mock` uses the deterministic offline analyzer. `huggingface` calls a real model. Other values fall back to `mock`. |
-| `HF_TOKEN` | empty | Hugging Face token, required when `LLM_MODE=huggingface`. |
-| `HF_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | Chat model on Inference Providers; must support structured output. |
-| `OPENAI_API_KEY` | empty | Optional, unused in v0.1. |
-| `CHECKPOINT_DB_PATH` | `data/checkpoints.db` | SQLite file for checkpoints and the idempotency store. |
-| `GATEWAY_API_TOKEN` | `demo-token` | Placeholder token held only by the gateway. Never commit a real secret. |
+| `LLM_BASE_URL` | `https://router.huggingface.co/v1` | OpenAI-compatible endpoint |
+| `LLM_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | Open-weight model name |
+| `HF_TOKEN` | empty | Hugging Face token (or use `LLM_API_KEY`) |
+| `LLM_API_KEY` | empty | Alternative key name for Ollama / vLLM |
+| `LLM_TIMEOUT_SECONDS` | `60` | LLM request timeout |
+| `CHECKPOINT_DB_PATH` | `data/checkpoints.db` | SQLite file for checkpoints, queue, memory and idempotency |
+| `CHROMA_DB_PATH` | `data/chroma` | Persistent ChromaDB directory |
+| `RUNBOOKS_DIR` | `runbooks` | Markdown runbooks |
+| `GATEWAY_API_TOKEN` | `change-me-local-token` | Placeholder held only by the gateway. Never commit a real secret. |
 
-## Deployment (planned for step 6)
+## Deployment (planned)
 
-- **API**: deploy the Docker image on [Render](https://render.com) as a web service, with a persistent disk mounted on `/app/data` so checkpoints survive redeploys. Set `LLM_MODE=mock` for the public demo.
-- **UI**: a small review interface (scenario picker, proposal, Approve/Reject, "simulate restart") hosted on [Streamlit Community Cloud](https://streamlit.io/cloud) or as a static front end on [GitHub Pages](https://pages.github.com) calling the Render API.
+- **API**: deploy the Docker image on [Render](https://render.com) as a web service with a persistent disk mounted on `/app/data`. Set `HF_TOKEN` as a secret environment variable. The SQLite queue and ChromaDB need no extra service.
+- **UI**: a small review interface (scenario picker, proposal with cited runbooks, Approve/Reject, queue view) hosted on [Streamlit Community Cloud](https://streamlit.io/cloud) or as a static front end on [GitHub Pages](https://pages.github.com) calling the Render API.
 
 ## Roadmap
 
-- [x] Step 1: unified contracts, synthetic scenarios, web and webhook adapters, FastAPI endpoints
-- [x] Step 2: 4-node LangGraph workflow, SQLite checkpoints, human approval pause, idempotent tool gateway
-- [ ] Step 3: background execution queue, per-conversation concurrency, separated long-term memory
-- [ ] Step 4: sensitive-data masking and per-run step/budget limits in middleware
-- [ ] Step 5: traces with token/cost per step, offline eval suite in CI, online scoring
-- [ ] Step 6: public deployment and demo UI, LinkedIn demo video
+- [x] v0.1: unified contracts, synthetic scenarios, web and webhook adapters, 4-node LangGraph workflow, SQLite checkpoints, human approval, idempotent gateway
+- [x] v0.2: open-weight LLM diagnosis, ChromaDB runbook RAG, FastMCP tool server, async SQLite queue with priorities and conversation lock, split team/user memory, real integration tests
+- [ ] Next: sensitive-data masking and per-run step/budget limits, traces with tokens and cost per step, offline eval suite in CI, online scoring
+- [ ] Next: public deployment and demo UI, LinkedIn demo video
 
 ## License
 
 MIT
-# ops-triage-agent
