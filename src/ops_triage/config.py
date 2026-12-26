@@ -35,6 +35,22 @@ class Settings:
     chroma_db_path: Path
     runbooks_dir: Path
     gateway_api_token: str
+    max_steps_per_run: int = 6
+    max_llm_calls_per_run: int = 2
+    max_daily_llm_calls: int = 50
+    max_daily_budget_usd: float = 1.00
+    llm_price_input_per_mtok: float = 0.20
+    llm_price_output_per_mtok: float = 0.80
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    return default if raw is None or raw.strip() == "" else int(raw)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    return default if raw is None or raw.strip() == "" else float(raw)
 
 
 def load_settings() -> Settings:
@@ -50,4 +66,10 @@ def load_settings() -> Settings:
         runbooks_dir=Path(os.getenv("RUNBOOKS_DIR", "runbooks")),
         # Placeholder default for local runs; override through the environment.
         gateway_api_token=os.getenv("GATEWAY_API_TOKEN", "change-me-local-token"),
+        max_steps_per_run=_env_int("MAX_STEPS_PER_RUN", 6),
+        max_llm_calls_per_run=_env_int("MAX_LLM_CALLS_PER_RUN", 2),
+        max_daily_llm_calls=_env_int("MAX_DAILY_LLM_CALLS", 50),
+        max_daily_budget_usd=_env_float("MAX_DAILY_BUDGET_USD", 1.00),
+        llm_price_input_per_mtok=_env_float("LLM_PRICE_INPUT_PER_MTOK", 0.20),
+        llm_price_output_per_mtok=_env_float("LLM_PRICE_OUTPUT_PER_MTOK", 0.80),
     )

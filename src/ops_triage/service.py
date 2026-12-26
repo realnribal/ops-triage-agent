@@ -18,13 +18,17 @@ from langgraph.types import Command
 
 from ops_triage.agent.diagnosis import LLMDiagnoser
 from ops_triage.agent.graph import build_graph
+from ops_triage.budget import BudgetLedger
 from ops_triage.config import Settings, load_settings
 from ops_triage.contracts import AgentRequest, ApprovalDecision, RunStatus, RunView
+from ops_triage.evals.online import score_run
+from ops_triage.guardrails import redact_text
 from ops_triage.gateway.tool_gateway import ToolGateway
 from ops_triage.mcp_client import MCPToolClient
 from ops_triage.memory import MemoryStore
 from ops_triage.queue import TaskQueue
 from ops_triage.rag.runbook_store import RunbookStore
+from ops_triage.telemetry import Telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +58,12 @@ class TriageService:
         self.runbooks = RunbookStore(settings.chroma_db_path, settings.runbooks_dir)
         self.runbooks.index_runbooks()
         self.mcp = MCPToolClient(settings)
-        self.diagnoser = LLMDiagnoser(settings)
-        self.graph = build_graph(self.checkpointer, self.mcp, self.diagnoser, self.memory)
+        self.budget = BudgetLedger(db_path, settings)
+        self.telemetry = Telemetry(db_path)
+        self.diagnoser = LLMDiagnoser(settings, self.budget)
+        self.graph = build_graph(
+            self.checkpointer, self.mcp, self.diagnoser, self.memory, self.budget, self.telemetry
+        )
 
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -70,6 +78,8 @@ class TriageService:
         self.gateway.close()
         self.memory.close()
         self.queue.close()
+        self.budget.close()
+        self.telemetry.close()
         self._saver_conn.close()
 
     # -- worker -----------------------------------------------------------------
@@ -146,7 +156,7 @@ class TriageService:
                 status = RunStatus(raw) if raw in RunStatus._value2member_map_ else RunStatus.RUNNING
 
         base = job or {}
-        return RunView(
+        view = RunView(
             run_id=run_id,
             status=status,
             conversation_id=values.get("conversation_id") or base.get("conversation_id"),
@@ -164,11 +174,20 @@ class TriageService:
             execution=values.get("execution"),
             trace=values.get("trace", []),
         )
+        view.eval_score = score_run(view, self.settings, self.budget.run_usage(run_id))
+        return view
+
+    def get_trace(self, run_id: str) -> dict[str, Any]:
+        view = self.get_run(run_id)
+        return self.telemetry.export_run(run_id, view.status.value)
 
     # -- operations -------------------------------------------------------------
     def submit(self, request: AgentRequest) -> RunView:
         if self.queue.get(request.run_id):
             raise ValueError(f"run_id already exists: {request.run_id}")
+        # Mask before the request is persisted, so raw PII never lands in the queue or checkpoints.
+        safe_message, _ = redact_text(request.message)
+        request = request.model_copy(update={"message": safe_message})
         self.queue.enqueue(request)
         self._wake.set()
         return self.get_run(request.run_id)

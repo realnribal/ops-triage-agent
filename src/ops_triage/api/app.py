@@ -92,10 +92,21 @@ def create_app(service: TriageService | None = None, start_worker: bool = True) 
     def queue(request: Request) -> list[dict[str, Any]]:
         return svc(request).queue.list()
 
+    @app.get("/usage")
+    def usage(request: Request) -> dict[str, Any]:
+        return svc(request).budget.daily_usage()
+
     @app.get("/runs/{run_id}", response_model=RunView)
     def get_run(run_id: str, request: Request) -> RunView:
         try:
             return svc(request).get_run(run_id)
+        except RunNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"run not found: {run_id}") from exc
+
+    @app.get("/runs/{run_id}/trace")
+    def get_trace(run_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return svc(request).get_trace(run_id)
         except RunNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"run not found: {run_id}") from exc
 

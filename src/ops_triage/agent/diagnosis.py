@@ -15,6 +15,7 @@ import openai
 from openai import OpenAI
 from pydantic import ValidationError
 
+from ops_triage.budget import BudgetLedger, tokens_from_text
 from ops_triage.config import Settings
 from ops_triage.contracts import LLMTriageOutput, RunbookExcerpt
 
@@ -100,8 +101,10 @@ def _extract_json(text: str) -> Any:
 
 
 class LLMDiagnoser:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, budget: BudgetLedger | None = None) -> None:
         self.settings = settings
+        self.budget = budget
+        self.run_id: str | None = None
         self._client: OpenAI | None = None
 
     @property
@@ -122,6 +125,11 @@ class LLMDiagnoser:
             )
         return self._client
 
+    def _guard_and_count_attempt(self) -> None:
+        if self.budget is None or not self.run_id:
+            return
+        self.budget.authorize_llm_call(self.run_id)
+
     def diagnose(self, user_prompt: str) -> tuple[LLMTriageOutput, dict[str, Any]]:
         client = self._get_client()
         messages = [
@@ -130,6 +138,7 @@ class LLMDiagnoser:
         ]
         try:
             try:
+                self._guard_and_count_attempt()
                 completion = client.chat.completions.create(
                     model=self.settings.llm_model,
                     messages=messages,
@@ -138,6 +147,7 @@ class LLMDiagnoser:
                 )
             except openai.BadRequestError:
                 # Some OpenAI-compatible servers reject response_format; the prompt still demands JSON.
+                self._guard_and_count_attempt()
                 completion = client.chat.completions.create(
                     model=self.settings.llm_model, messages=messages, temperature=0
                 )
@@ -153,6 +163,13 @@ class LLMDiagnoser:
             raise LLMUnavailableError(f"LLM endpoint returned HTTP {exc.status_code}") from exc
 
         content = completion.choices[0].message.content if completion.choices else None
+        usage = getattr(completion, "usage", None)
+        prompt_tokens = int(getattr(usage, "prompt_tokens", None) or tokens_from_text(SYSTEM_PROMPT + user_prompt))
+        completion_tokens = int(getattr(usage, "completion_tokens", None) or tokens_from_text(content or ""))
+        cost = 0.0
+        if self.budget is not None and self.run_id:
+            # Count the call even when the answer is unusable: the provider already billed it.
+            cost = self.budget.record_llm_call(self.run_id, prompt_tokens, completion_tokens)
         if not content:
             raise LLMOutputError("LLM returned an empty response")
         data = _extract_json(content)
@@ -163,10 +180,10 @@ class LLMDiagnoser:
                 f"LLM JSON does not match the triage schema: {exc.error_count()} error(s)"
             ) from exc
 
-        usage = getattr(completion, "usage", None)
         meta = {
             "model": getattr(completion, "model", None) or self.settings.llm_model,
-            "prompt_tokens": getattr(usage, "prompt_tokens", None),
-            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "estimated_cost_usd": cost,
         }
         return output, meta

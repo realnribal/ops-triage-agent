@@ -104,6 +104,13 @@ class RunTraceEvent(BaseModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+class EvalScore(BaseModel):
+    score: float = Field(ge=0.0, le=1.0)
+    checks: dict[str, bool]
+    passed: int
+    total: int
+
+
 class RunView(BaseModel):
     """Public view of a run, rebuilt from the queue row and the persisted checkpoint."""
 
@@ -123,6 +130,7 @@ class RunView(BaseModel):
     decision: ApprovalDecision | None = None
     execution: ExecutionReceipt | None = None
     trace: list[RunTraceEvent] = Field(default_factory=list)
+    eval_score: EvalScore | None = None
 
 
 class MemoryEntry(BaseModel):
