@@ -1,5 +1,7 @@
 # ops-triage-agent
 
+[![CI](https://github.com/realnribal/ops-triage-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/realnribal/ops-triage-agent/actions/workflows/ci.yml)
+
 An **Ops/SRE incident triage agent** built on a production-grade, fully open-source foundation:
 
 - **Real open-weight LLM diagnosis**: `deepseek-ai/DeepSeek-V4.1-Flash` through Hugging Face Inference Providers (OpenAI-compatible endpoint), or any OpenAI-compatible server such as Ollama or vLLM.
@@ -11,7 +13,17 @@ An **Ops/SRE incident triage agent** built on a production-grade, fully open-sou
 
 The design follows the production checklist in LangChain's article [*Everything you need to take an agent to production*](https://www.langchain.com/blog/everything-you-need-to-take-an-agent-to-production).
 
-> **Status: v0.3.** All incidents, logs, services and runbooks are synthetic. Guardrails, budgets, OpenTelemetry traces and evals are included.
+> **Status: v1.0.** All incidents, logs, services and runbooks are synthetic. The demo UI is Streamlit; the API is meant to run on Render.
+
+## Live Demo
+
+| Surface | URL |
+| --- | --- |
+| Streamlit Community Cloud | `https://YOUR-APP.streamlit.app` |
+| Render API | `https://ops-triage-api.onrender.com` |
+| API docs | `https://ops-triage-api.onrender.com/docs` |
+
+Replace these placeholders after the first deploy. The UI reads `API_BASE_URL` from Streamlit secrets.
 
 ## Architecture (v0.2)
 
@@ -218,17 +230,42 @@ The integration tests use real SQLite, real ChromaDB indexing the real `runbooks
 - **Online eval** scores each run from 0 to 1: valid schema, relevant cited runbook, action consistent with the scenario, human pause respected, no PII leak, cost under the ceiling. The score is on `GET /runs/{run_id}`.
 - **Offline eval** is `tests/test_evals_v03.py`. GitHub Actions runs `pytest -v -m "not live_llm"` and fails if a guardrail or score regresses.
 
-## Deployment (planned)
+## Local UI
 
-- **API**: deploy the Docker image on [Render](https://render.com) as a web service with a persistent disk mounted on `/app/data`. Set `HF_TOKEN` as a secret environment variable. The SQLite queue and ChromaDB need no extra service.
-- **UI**: a small review interface (scenario picker, proposal with cited runbooks, Approve/Reject, queue view) hosted on [Streamlit Community Cloud](https://streamlit.io/cloud) or as a static front end on [GitHub Pages](https://pages.github.com) calling the Render API.
+```bash
+# terminal 1: API
+uvicorn ops_triage.api.app:app --port 8000
+
+# terminal 2: UI, which only needs streamlit and httpx
+pip install -r requirements-streamlit.txt
+API_BASE_URL=http://127.0.0.1:8000 streamlit run ui/streamlit_app.py
+```
+
+## Deploy in 5 minutes
+
+1. Push this repository to GitHub.
+2. On [Render](https://render.com), create a Blueprint from `render.yaml`. Set `HF_TOKEN` and `GATEWAY_API_TOKEN` in the dashboard. They are not stored in the repo.
+3. Wait until `https://<render-service>/health` returns `"status": "ok"`.
+4. On [Streamlit Community Cloud](https://share.streamlit.io), deploy `ui/streamlit_app.py`. The entrypoint directory contains `ui/requirements.txt` with only `streamlit` and `httpx`, so the UI does not install FastAPI or ChromaDB. `requirements-streamlit.txt` holds the same two packages.
+5. In the Streamlit app secrets, set `API_BASE_URL = "https://<render-service>"`.
+
+The container listens on `0.0.0.0` and on Render's `PORT` (default `8000`). CORS defaults to `CORS_ORIGINS=*`.
+
+## Limits
+
+- Incidents, logs, metrics and runbooks are synthetic. A remediation receipt is simulated; nothing is restarted, rolled back or deleted.
+- Hugging Face usage is capped by `MAX_DAILY_LLM_CALLS` and `MAX_DAILY_BUDGET_USD`. When a cap is reached, new runs fail before the provider is called.
+- `render.yaml` sets `LLM_MODEL=deepseek-ai/DeepSeek-V4.1-Flash`, the same default as the local API.
+- Render's free filesystem is ephemeral. SQLite checkpoints and the daily quota reset when the service is redeployed, unless a persistent disk is mounted on `/app/data`.
+- The public demo has no user authentication. Do not send real incident data or real secrets.
 
 ## Roadmap
 
 - [x] v0.1: unified contracts, synthetic scenarios, web and webhook adapters, 4-node LangGraph workflow, SQLite checkpoints, human approval, idempotent gateway
 - [x] v0.2: open-weight LLM diagnosis, ChromaDB runbook RAG, FastMCP tool server, async SQLite queue with priorities and conversation lock, split team/user memory, real integration tests
 - [x] v0.3: PII masking, step and LLM budgets, OpenTelemetry traces, online scoring, offline evals in CI
-- [ ] Next: public deployment and demo UI, LinkedIn demo video
+- [x] v1.0: Streamlit demo UI, Render blueprint, CORS, LinkedIn demo script
+- [ ] Next: record the LinkedIn demo video
 
 ## License
 
