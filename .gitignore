@@ -17,6 +17,7 @@ htmlcov/
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite3
 data/*
 !data/.gitkeep
 

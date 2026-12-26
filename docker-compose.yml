@@ -4,14 +4,19 @@ services:
     container_name: ops-triage-agent
     ports:
       - "8000:8000"
+    env_file:
+      # Local file with HF_TOKEN. Never commit it.
+      - path: .env
+        required: false
     environment:
-      LLM_MODE: ${LLM_MODE:-mock}
-      HF_TOKEN: ${HF_TOKEN:-}
-      HF_MODEL: ${HF_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://router.huggingface.co/v1}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}
       CHECKPOINT_DB_PATH: /app/data/checkpoints.db
+      CHROMA_DB_PATH: /app/data/chroma
+      RUNBOOKS_DIR: /app/runbooks
       # Demo placeholder only. Override in a local .env file, never commit a real token.
-      GATEWAY_API_TOKEN: ${GATEWAY_API_TOKEN:-demo-token}
+      GATEWAY_API_TOKEN: ${GATEWAY_API_TOKEN:-change-me-local-token}
     volumes:
-      # Persist checkpoints and the idempotency store across container restarts.
+      # Persist checkpoints, queue, memory, idempotency store and ChromaDB across restarts.
       - ./data:/app/data
     restart: unless-stopped
